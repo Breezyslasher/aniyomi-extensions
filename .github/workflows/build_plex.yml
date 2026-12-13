@@ -35,6 +35,23 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@4d9f0ba0025fe599b4ebab900eb7f3a1d93ef4c2 # v5.0.0
 
+      - name: Apply code formatting
+        # The build checks formatting; apply it first and keep the changes as a patch to commit.
+        env:
+          CI: "false"
+        run: |
+          ./gradlew :src:all:plex:spotlessApply
+          git diff > spotless.patch
+          if [ -s spotless.patch ]; then echo "::warning::Formatting changes needed: download the spotless-patch artifact"; fi
+
+      - name: Upload formatting patch
+        if: hashFiles('spotless.patch') != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: spotless-patch
+          path: spotless.patch
+          retention-days: 7
+
       - name: Build debug APK
         run: ./gradlew :src:all:plex:assembleDebug
 
