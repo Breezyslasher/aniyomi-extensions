@@ -23,10 +23,13 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import keiyoushi.utils.getPreferences
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import okhttp3.Dns
@@ -36,15 +39,16 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
-import rx.Single
-import rx.schedulers.Schedulers
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.UUID
 
-class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSource(), UnmeteredSource {
+class Plex(private val suffix: String) :
+    AnimeHttpSource(),
+    ConfigurableAnimeSource,
+    UnmeteredSource {
 
     internal val preferences: SharedPreferences by lazy { getPreferences() }
 
@@ -80,8 +84,7 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
 
     // ============================== Popular ===============================
 
-    override suspend fun getPopularAnime(page: Int): AnimesPage =
-        browse(page, selectedSections(), Sort("titleSort", ascending = true), unwatched = false, query = null)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = browse(page, selectedSections(), SortOrder("titleSort", ascending = true), unwatched = false, query = null)
 
     override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException()
 
@@ -89,8 +92,7 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
 
     // =============================== Latest ===============================
 
-    override suspend fun getLatestUpdates(page: Int): AnimesPage =
-        browse(page, selectedSections(), LATEST_SORT, unwatched = false, query = null)
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = browse(page, selectedSections(), LATEST_SORT, unwatched = false, query = null)
 
     override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
 
@@ -100,7 +102,7 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
 
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         val libraryKey = filters.filterIsInstance<LibraryFilter>().firstOrNull()?.selectedKey
-        val sort = filters.filterIsInstance<SortFilter>().firstOrNull()?.toSort() ?: Sort("titleSort", ascending = true)
+        val sort = filters.filterIsInstance<SortFilter>().firstOrNull()?.toSort() ?: SortOrder("titleSort", ascending = true)
         val unwatched = filters.filterIsInstance<UnwatchedFilter>().firstOrNull()?.state ?: false
 
         val sections = if (libraryKey != null) {
@@ -119,7 +121,7 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
     // ============================== Browsing ==============================
 
     /** A Plex sort field ("titleSort", "addedAt", ...) and its direction. [field] is null for "Latest". */
-    private data class Sort(val field: String?, val ascending: Boolean)
+    private data class SortOrder(val field: String?, val ascending: Boolean)
 
     private class SectionPage(val items: List<MetadataDto>, val hasMore: Boolean)
 
@@ -128,7 +130,7 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
      * Plex has no listing across several libraries, so each library is paged on
      * its own and the pages are merged in the same order the server sorted them.
      */
-    private suspend fun browse(page: Int, sections: List<SectionCache>, sort: Sort, unwatched: Boolean, query: String?): AnimesPage {
+    private suspend fun browse(page: Int, sections: List<SectionCache>, sort: SortOrder, unwatched: Boolean, query: String?): AnimesPage {
         if (sections.isEmpty()) throw Exception("No movie or TV show libraries found on the Plex server.")
         val serverUrl = server()
         // Several libraries share one page, so each one gets its part of it.
@@ -151,14 +153,16 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
         section: SectionCache,
         page: Int,
         pageSize: Int,
-        sort: Sort,
+        sort: SortOrder,
         unwatched: Boolean,
         query: String?,
     ): SectionPage {
         val sortParam = when {
             // For shows, the newest episode, so shows with new episodes come first.
             sort.field == null -> if (section.type == "show") "episode.addedAt:desc" else "addedAt:desc"
+
             sort.ascending -> sort.field
+
             else -> "${sort.field}:desc"
         }
         val start = (page - 1) * pageSize
@@ -178,7 +182,7 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
     }
 
     /** Merges lists that are each already sorted by [sort] into one sorted list. */
-    private fun mergePages(lists: List<List<MetadataDto>>, sort: Sort): List<MetadataDto> {
+    private fun mergePages(lists: List<List<MetadataDto>>, sort: SortOrder): List<MetadataDto> {
         if (lists.size == 1) return lists.first()
         val comparator = sort.comparator()
             // No field to compare ("Latest" across shows and movies): take turns.
@@ -201,7 +205,7 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
         }
     }
 
-    private fun Sort.comparator(): Comparator<MetadataDto>? {
+    private fun SortOrder.comparator(): Comparator<MetadataDto>? {
         val base: Comparator<MetadataDto> = when (field) {
             "titleSort" -> compareBy(String.CASE_INSENSITIVE_ORDER) { it.titleSort ?: it.title }
             "addedAt" -> compareBy { it.addedAt ?: 0L }
@@ -230,23 +234,25 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
         )
     }
 
-    private class LibraryFilter(val sections: List<SectionCache>) : AnimeFilter.Select<String>(
-        "Library",
-        (listOf("Selected libraries") + sections.map { it.title }).toTypedArray(),
-        0,
-    ) {
+    private class LibraryFilter(val sections: List<SectionCache>) :
+        AnimeFilter.Select<String>(
+            "Library",
+            (listOf("Selected libraries") + sections.map { it.title }).toTypedArray(),
+            0,
+        ) {
         /** Null for "Selected libraries" (the ones chosen in the settings). */
         val selectedKey get() = if (state == 0) null else sections.getOrNull(state - 1)?.key
     }
 
-    private class SortFilter : AnimeFilter.Sort(
-        "Sort by",
-        SORT_OPTIONS.map { it.first }.toTypedArray(),
-        Selection(0, true),
-    ) {
-        fun toSort(): Sort {
-            val selection = state ?: return Sort("titleSort", ascending = true)
-            return Sort(SORT_OPTIONS[selection.index].second, selection.ascending)
+    private class SortFilter :
+        AnimeFilter.Sort(
+            "Sort by",
+            SORT_OPTIONS.map { it.first }.toTypedArray(),
+            Selection(0, true),
+        ) {
+        fun toSort(): SortOrder {
+            val selection = state ?: return SortOrder("titleSort", ascending = true)
+            return SortOrder(SORT_OPTIONS[selection.index].second, selection.ascending)
         }
     }
 
@@ -328,6 +334,7 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
                     .mediaContainer.metadata
                     .filter { it.type == "episode" }
             }
+
             else -> listOf(item)
         }
 
@@ -517,13 +524,14 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
     init {
         // Refresh the server and library lists in the background for the settings screen.
         if (session.hasAccount || session.currentServerUrl.isNotEmpty()) {
-            Single.fromCallable {
-                if (session.hasAccount) runCatching { session.fetchServers() }
-                fetchSections()
+            CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+                try {
+                    if (session.hasAccount) runCatching { session.fetchServers() }
+                    fetchSections()
+                } catch (e: Exception) {
+                    Log.e(LOG_TAG, "Failed to refresh Plex libraries", e)
+                }
             }
-                .subscribeOn(Schedulers.io())
-                .observeOn(Schedulers.io())
-                .subscribe({}, { Log.e(LOG_TAG, "Failed to refresh Plex libraries", it) })
         }
     }
 
@@ -726,7 +734,7 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
     companion object {
         private const val PAGE_SIZE = 30
         private const val MIN_SECTION_PAGE_SIZE = 10
-        private val LATEST_SORT = Sort(null, ascending = false)
+        private val LATEST_SORT = SortOrder(null, ascending = false)
         private const val PIN_POLL_MS = 2000L
         private const val STREAM_SUBTITLE = 3
         private const val LOG_TAG = "Plex"

@@ -317,8 +317,10 @@ class PlexInterceptor(private val session: PlexSession) : Interceptor {
 
     private fun IOException.isConnectionFailure(): Boolean = when (this) {
         is ConnectException, is UnknownHostException, is NoRouteToHostException -> true
+
         // Connect timeouts only: a slow read (a transcode starting up) is not a dead address.
         is SocketTimeoutException -> message?.contains("connect", ignoreCase = true) == true
+
         else -> false
     }
 
