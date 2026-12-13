@@ -16,7 +16,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -157,6 +163,8 @@ class PlexSession(
 
     private val manualAddress get() = preferences.getString(Plex.ADDRESS_KEY, "")!!.trim().trimEnd('/')
 
+    val hasManualAddress get() = manualAddress.isNotEmpty()
+
     /** The server URL in use, without any network access. Empty if not resolved yet. */
     val currentServerUrl: String
         get() = manualAddress.ifEmpty { preferences.getString(SERVER_URL_KEY, "")!! }
@@ -187,6 +195,17 @@ class PlexSession(
             .apply()
     }
 
+    /**
+     * Forgets [failedUrl] if it is still the saved address. Requests that fail
+     * together then trigger one search, not one each.
+     */
+    @Synchronized
+    fun forgetServerUrl(failedUrl: String) {
+        if (preferences.getString(SERVER_URL_KEY, "") == failedUrl) {
+            preferences.edit().remove(SERVER_URL_KEY).commit()
+        }
+    }
+
     @Synchronized
     private fun resolveConnection() {
         if (manualAddress.isNotEmpty()) return
@@ -206,7 +225,7 @@ class PlexSession(
             .flatMap { listOfNotNull(it.uri.trimEnd('/'), plexDirectFallbackUrl(it.uri)) }
             .distinct()
 
-        val working = candidates.firstOrNull { probe(it, token) }
+        val working = probeAll(candidates, token)
             ?: throw IOException("Could not reach Plex server \"${server.name}\" on any of its addresses")
 
         Log.i(LOG_TAG, "Using Plex server ${server.name} at $working")
@@ -215,6 +234,24 @@ class PlexSession(
             .putString(SERVER_TOKEN_KEY, token)
             .putString(SERVER_MACHINE_KEY, server.clientIdentifier)
             .apply()
+    }
+
+    /**
+     * Tries every address at once and returns the first one in [candidates]
+     * order (local, remote, relay) that answered. Waiting is bounded by the
+     * slowest address ahead of the winner, not by the sum of all timeouts.
+     */
+    private fun probeAll(candidates: List<String>, token: String): String? {
+        if (candidates.isEmpty()) return null
+        val executor = Executors.newFixedThreadPool(candidates.size.coerceAtMost(MAX_PARALLEL_PROBES))
+        return try {
+            val results = candidates.map { url -> executor.submit(Callable { probe(url, token) }) }
+            candidates.indices.firstOrNull { i ->
+                runCatching { results[i].get(PROBE_TIMEOUT_SECONDS + 3, TimeUnit.SECONDS) }.getOrDefault(false)
+            }?.let { candidates[it] }
+        } finally {
+            executor.shutdownNow()
+        }
     }
 
     private fun probe(url: String, token: String): Boolean {
@@ -229,6 +266,7 @@ class PlexSession(
         const val PLEX_TV = "https://plex.tv"
         const val PRODUCT = "Aniyomi"
         private const val PROBE_TIMEOUT_SECONDS = 5L
+        private const val MAX_PARALLEL_PROBES = 8
         private const val LOG_TAG = "PlexSession"
 
         private const val CLIENT_ID_KEY = "client_id"
@@ -241,9 +279,9 @@ class PlexSession(
 }
 
 /**
- * Adds the X-Plex-* headers and the right token to every request, signs in
- * again on a 401, and forgets the server address when it stops answering so
- * the next request looks for a working one.
+ * Adds the X-Plex-* headers and the right token to every request and signs in
+ * again on a 401. When the saved server address stops answering, it finds a
+ * working one and sends the request again there.
  */
 class PlexInterceptor(private val session: PlexSession) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -253,10 +291,20 @@ class PlexInterceptor(private val session: PlexSession) : Interceptor {
         val response = try {
             chain.proceed(original.withPlexAuth(isPlexTv))
         } catch (e: IOException) {
-            if (!isPlexTv && original.url.toString().startsWith(session.currentServerUrl)) {
-                session.clearServerConnection()
+            val oldBase = session.currentServerUrl
+            // A cancelled request (a cover scrolled out of view) says nothing about the server.
+            if (isPlexTv || chain.call().isCanceled() || !e.isConnectionFailure() ||
+                oldBase.isEmpty() || !original.url.toString().startsWith(oldBase) || session.hasManualAddress
+            ) {
+                throw e
             }
-            throw e
+            session.forgetServerUrl(oldBase)
+            val newBase = runCatching { session.serverUrl() }.getOrNull()
+            if (newBase == null || newBase == oldBase) throw e
+            val moved = original.newBuilder()
+                .url(newBase + original.url.toString().removePrefix(oldBase))
+                .build()
+            chain.proceed(moved.withPlexAuth(isPlexTv = false))
         }
 
         if (response.code == 401 && session.canReLogin) {
@@ -265,6 +313,13 @@ class PlexInterceptor(private val session: PlexSession) : Interceptor {
             return chain.proceed(original.withPlexAuth(isPlexTv))
         }
         return response
+    }
+
+    private fun IOException.isConnectionFailure(): Boolean = when (this) {
+        is ConnectException, is UnknownHostException, is NoRouteToHostException -> true
+        // Connect timeouts only: a slow read (a transcode starting up) is not a dead address.
+        is SocketTimeoutException -> message?.contains("connect", ignoreCase = true) == true
+        else -> false
     }
 
     private fun Request.withPlexAuth(isPlexTv: Boolean): Request {
