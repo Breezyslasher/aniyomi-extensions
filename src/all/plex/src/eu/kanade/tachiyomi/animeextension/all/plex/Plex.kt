@@ -8,7 +8,6 @@ import android.text.InputType
 import android.util.Log
 import android.widget.Toast
 import androidx.preference.ListPreference
-import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
@@ -463,13 +462,14 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
             restartRequired = true,
         )
 
-        Preference(screen.context).apply {
+        SwitchPreferenceCompat(screen.context).apply {
             key = "link_account"
             title = "Link with plex.tv/link"
-            summary = "Sign in with a code instead of a password (works with two-factor authentication)"
-            setOnPreferenceClickListener {
+            summary = "Tap to sign in with a code instead of a password (works with two-factor authentication)"
+            setDefaultValue(false)
+            setOnPreferenceChangeListener { _, _ ->
                 startPinLogin(screen)
-                true
+                false // Only an action: the switch itself never changes.
             }
         }.also(screen::addPreference)
 
@@ -513,7 +513,7 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
             entries = servers.map { it.name }.toTypedArray()
             entryValues = servers.map { it.id }.toTypedArray()
             setDefaultValue("")
-            isEnabled = servers.isNotEmpty()
+            setEnabled(servers.isNotEmpty())
             setOnPreferenceChangeListener { _, _ ->
                 session.clearServerConnection()
                 preferences.edit().remove(MEDIALIB_KEY).remove(SECTIONS_CACHE_KEY).apply()
@@ -548,7 +548,7 @@ class Plex(private val suffix: String) : ConfigurableAnimeSource, AnimeHttpSourc
             entries = sections.map { it.title }.toTypedArray()
             entryValues = sections.map { it.key }.toTypedArray()
             setDefaultValue("")
-            isEnabled = sections.isNotEmpty()
+            setEnabled(sections.isNotEmpty())
         }.also(screen::addPreference)
 
         ListPreference(screen.context).apply {
