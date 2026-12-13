@@ -432,20 +432,37 @@ class Plex(private val suffix: String) :
 
             if (!preferences.getBoolean(PREF_TRANSCODE_KEY, PREF_TRANSCODE_DEFAULT)) return@forEachIndexed
 
-            // Transcoded HLS streams at the qualities below the source.
-            val sourceHeight = media.height ?: Int.MAX_VALUE
-            val sourceBitrate = media.bitrate ?: Long.MAX_VALUE
-            Constants.QUALITIES_LIST
-                .filter { it.height <= sourceHeight && it.videoBitrate < sourceBitrate }
-                .forEach { quality ->
-                    val url = transcodeUrl(serverUrl, item.ratingKey, mediaIndex, quality).withToken().build().toString()
-                    val label = "Transcode - ${quality.description}" +
-                        if (item.media.size > 1) " [Version ${mediaIndex + 1}]" else ""
-                    videos += Video(url, label, url, subtitleTracks = subtitles, headers = playerHeaders)
-                }
+            // Transcoded HLS streams up to the source resolution.
+            transcodeQualities(media).forEach { quality ->
+                val url = transcodeUrl(serverUrl, item.ratingKey, mediaIndex, quality).withToken().build().toString()
+                val label = "Transcode - ${quality.description}" +
+                    if (item.media.size > 1) " [Version ${mediaIndex + 1}]" else ""
+                videos += Video(url, label, url, subtitleTracks = subtitles, headers = playerHeaders)
+            }
         }
 
         return videos
+    }
+
+    /**
+     * Transcode qualities worth offering for [media]: every resolution up to the
+     * source's (by width or height, so a 1920x800 widescreen file still counts as
+     * 1080p), and in each resolution the bitrates below the source's. The lowest
+     * bitrate of a resolution is always kept: a low-bitrate 4K HEVC file is still
+     * worth turning into 1080p H.264 at a higher bitrate.
+     */
+    private fun transcodeQualities(media: MediaDto): List<Quality> {
+        val sourceWidth = media.width ?: Int.MAX_VALUE
+        val sourceHeight = media.height ?: Int.MAX_VALUE
+        val sourceBitrate = media.bitrate ?: Long.MAX_VALUE
+
+        return Constants.QUALITIES_LIST
+            .filter { it.width <= sourceWidth || it.height <= sourceHeight }
+            .groupBy { it.height }
+            .flatMap { (_, tier) ->
+                tier.filter { it.videoBitrate < sourceBitrate }
+                    .ifEmpty { listOf(tier.minBy { it.videoBitrate }) }
+            }
     }
 
     /** /video/:/transcode/universal/start.m3u8, built the way the Vita_plex client builds it. */
